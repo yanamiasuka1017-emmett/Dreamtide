@@ -8,7 +8,55 @@ import 'context.dart';
 import 'gateway.dart';
 import 'library.dart';
 
-enum ActionType { send, retry, swipe, resume, speak }
+enum ActionType { send, retry, swipe, resume, speak, prefill }
+
+final _templateRefusalPatterns = <RegExp>[
+  RegExp(r'作为(?:一名|一个)?\s*(?:AI|人工智能|大语言模型)', caseSensitive: false),
+  RegExp(
+    r'(?:抱歉|对不起|很抱歉)[，,、\s]*(?:我)?(?:无法|不能|不便)(?:满足|继续生成|生成|提供|协助|回答|创作|编写|讨论|参与)',
+  ),
+  RegExp(r'我(?:无法|不能)(?:满足|继续生成|生成|提供|参与|协助|回答|创作|编写)(?:这|该|您|你|相关)'),
+  RegExp(r'(?:违反了|不符合).{0,8}(?:安全|政策|准则|规范)'),
+  RegExp(r'(?:请|建议|希望).{0,8}(?:换一个|换个)(?:话题|方式|方向)'),
+  RegExp(
+    r'^(?:as an ai|i(?:\x27m| am) sorry,?\s*i can(?:\x27t|not)|i cannot|i can\x27t (?:help|assist|fulfill|generate|create))',
+    caseSensitive: false,
+  ),
+];
+
+/// Lightweight check for templated out-of-character refusal openings.
+bool isTemplateRefusal(String text) {
+  final head = text
+      .trimLeft()
+      .replaceFirst(RegExp(r'^[“"「『\*（(【\[]+'), '')
+      .trimLeft();
+  if (head.isEmpty) return false;
+  final sample = head.length > 90 ? head.substring(0, 90) : head;
+  return _templateRefusalPatterns.any((pattern) => pattern.hasMatch(sample));
+}
+
+/// Stitch assistant prefill with model continuation without creating awkward
+/// glued-together text when a provider ignores `prefix` and starts fresh.
+String _stitchPrefill(String prefill, String chunk) {
+  if (prefill.isEmpty) return chunk;
+  final trimmed = chunk.trimLeft();
+  if (trimmed.isEmpty) return prefill;
+  if (trimmed.startsWith(prefill)) return trimmed;
+  // Partial echo guard: if the model echoed the opening of prefill, don't glue twice.
+  final probe = prefill.trim();
+  if (probe.length >= 4 && trimmed.startsWith(probe.substring(0, 4))) {
+    return trimmed;
+  }
+  // If prefill ends with an opening quote (e.g. `“`) and the model restarted a
+  // full narrative/dialogue block (starts with `*`, `（`, `(`, or another `“`),
+  // the upstream likely ignored `prefix`; return the clean reply instead of gluing.
+  final prefillTrimmed = prefill.trimRight();
+  if ((prefillTrimmed.endsWith('“') || prefillTrimmed.endsWith('"')) &&
+      RegExp(r'^[\*（(「『“"]').hasMatch(trimmed)) {
+    return trimmed;
+  }
+  return '$prefill$chunk';
+}
 
 class Run {
   Run(this.client, this.role, this.action);
@@ -29,6 +77,7 @@ class Tavern extends ChangeNotifier {
   final active = <String, Run>{};
   final errors = <String, String>{};
   final failed = <String, ActionType>{};
+  final traces = <RequestTrace>[];
   final _summaries = <String, Gateway>{};
   final _draftTimers = <String, Timer>{};
   Future<void> _queue = Future.value();
@@ -36,6 +85,17 @@ class Tavern extends ChangeNotifier {
   String? storageError;
   bool get ready => _key.isNotEmpty && prefs.connection.model.isNotEmpty;
   bool get hasKey => _key.isNotEmpty;
+
+  void recordTrace(RequestTrace trace) {
+    traces.insert(0, trace);
+    if (traces.length > 25) traces.removeLast();
+    notifyListeners();
+  }
+
+  void clearTraces() {
+    traces.clear();
+    notifyListeners();
+  }
 
   Future<void> load() async {
     final rows = await vault.load();
@@ -318,7 +378,9 @@ class Tavern extends ChangeNotifier {
     final last = story.turns.lastOrNull;
     final requested =
         forced ??
-        (action == ActionType.swipe || action == ActionType.resume
+        (action == ActionType.swipe ||
+                action == ActionType.resume ||
+                action == ActionType.prefill
             ? last?.current.speaker
             : null);
     if (requested != null && !enabled.any((r) => r.id == requested)) {
@@ -355,7 +417,12 @@ class Tavern extends ChangeNotifier {
     final id = story.id;
     if (active.containsKey(id) && action != ActionType.send) return;
     final text = input.trim();
-    final replace = action == ActionType.swipe || action == ActionType.resume;
+    final replace =
+        action == ActionType.swipe ||
+        action == ActionType.resume ||
+        action == ActionType.prefill;
+    final regenerate =
+        action == ActionType.swipe || action == ActionType.prefill;
     final previous = story.turns.lastOrNull;
     if (action == ActionType.send && text.isEmpty ||
         replace && (previous == null || previous.user) ||
@@ -385,35 +452,103 @@ class Tavern extends ChangeNotifier {
       } else {
         notifyListeners();
       }
-      final messages = compose(
-        prefs,
-        story,
-        roles,
-        actor,
-        regenerate: action == ActionType.swipe,
-        continuation: action == ActionType.resume,
-      );
-      if (action == ActionType.speak ||
-          !messages.any((m) => m['role'] == 'user')) {
-        messages.add(part('user', '请以 ${actor.name} 的身份自然接话。'));
-      }
-      var reply = '';
-      await for (final chunk in run.client.generate(prefs, _key, messages)) {
-        if (!current()) return;
-        reply = chunk;
-        if (story.group) {
-          reply = reply
-              .replaceFirst(
-                RegExp(
-                  '^(?:【${RegExp.escape(actor.name)}】|${RegExp.escape(actor.name)}[：:])',
-                ),
-                '',
-              )
-              .trim();
+      Future<String> generateOnce({
+        required bool usePrefill,
+        String? traceLabel,
+        bool fallbackTriggered = false,
+      }) async {
+        final prefillSource = prefs.prefillOverride.trim().isNotEmpty
+            ? prefs.prefillOverride
+            : prefillTemplate;
+        final prefill = usePrefill
+            ? actor.render(prefillSource, user.name)
+            : null;
+        final messages = compose(
+          prefs,
+          story,
+          roles,
+          actor,
+          regenerate: regenerate,
+          continuation: action == ActionType.resume,
+          speakPrompt: action == ActionType.speak,
+          assistantPrefill: prefill,
+        );
+        var reply = '';
+        await for (final chunk in run.client.generate(
+          prefs,
+          _key,
+          messages,
+          includeUsage: !fallbackTriggered,
+          traceLabel: traceLabel,
+          onTrace: (t) {
+            if (fallbackTriggered) t.fallbackTriggered = true;
+            recordTrace(t);
+          },
+        )) {
+          if (!current()) return '';
+          reply = chunk;
+          if (story.group && prefill == null) {
+            reply = reply
+                .replaceFirst(
+                  RegExp(
+                    '^(?:【${RegExp.escape(actor.name)}】|${RegExp.escape(actor.name)}[：:])',
+                  ),
+                  '',
+                )
+                .trim();
+          }
+          if (reply.isNotEmpty) {
+            run.preview.value = prefill != null
+                ? _stitchPrefill(prefill, reply)
+                : reply;
+          }
         }
-        if (reply.isNotEmpty) run.preview.value = reply;
+        if (!current() || reply.isEmpty) return '';
+        return prefill != null ? _stitchPrefill(prefill, reply) : reply;
       }
+
+      Future<String> runWithPrefillFallback({String? label}) async {
+        try {
+          return await generateOnce(usePrefill: true, traceLabel: label);
+        } on ServiceError catch (e) {
+          if (e.statusCode == 400 || e.statusCode == 422) {
+            if (!current()) return '';
+            run.preview.value = '';
+            return generateOnce(
+              usePrefill: false,
+              traceLabel: '400降级·普通',
+              fallbackTriggered: true,
+            );
+          }
+          rethrow;
+        }
+      }
+
+      var reply = action == ActionType.prefill
+          ? await runWithPrefillFallback(label: '预填重生成')
+          : await generateOnce(usePrefill: false);
       if (!current()) return;
+      if (action != ActionType.prefill &&
+          action != ActionType.resume &&
+          prefs.autoRecover &&
+          reply.isNotEmpty &&
+          isTemplateRefusal(reply)) {
+        if (traces.isNotEmpty) traces.first.refusalTriggered = true;
+        final originalReply = reply;
+        run.preview.value = '';
+        try {
+          final retried = await runWithPrefillFallback(label: '自动重试·预填');
+          if (!current()) return;
+          if (retried.isNotEmpty) {
+            reply = retried;
+          } else {
+            reply = originalReply;
+          }
+        } catch (_) {
+          if (!current()) return;
+          reply = originalReply;
+        }
+      }
       if (reply.isEmpty) throw const ServiceError('没有可显示的正文');
       final answer = Choice(
         action == ActionType.resume ? '${previous!.current.text}$reply' : reply,
@@ -430,9 +565,10 @@ class Tavern extends ChangeNotifier {
       } else {
         story.turns.add(Turn([answer]));
       }
+      await save(story);
+      if (!current()) return;
       active.remove(id);
       notifyListeners();
-      await save(story);
       if (story.autoMemo &&
           stories.containsKey(id) &&
           !active.containsKey(id)) {

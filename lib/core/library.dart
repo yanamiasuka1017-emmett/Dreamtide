@@ -94,6 +94,7 @@ class Story {
   String note = '', memo = '', draft = '';
   bool autoMemo = false;
   int summarized = 0;
+  int windowStart = 0;
   final turns = <Turn>[];
   final muted = <String>{};
   final facts = <String>[];
@@ -101,10 +102,14 @@ class Story {
   void resetMemo() {
     memo = '';
     summarized = 0;
+    windowStart = 0;
   }
 
   void invalidateFrom(int index) {
     if (index < summarized) resetMemo();
+    if (index < windowStart) {
+      windowStart = index.clamp(summarized, turns.length);
+    }
   }
 
   Json toJson() => {
@@ -118,6 +123,7 @@ class Story {
     'memo': memo,
     'autoMemo': autoMemo,
     'summarized': summarized,
+    'windowStart': windowStart,
     'turns': turns,
     'muted': muted.toList(),
     'facts': facts,
@@ -141,6 +147,8 @@ class Story {
       0,
       story.turns.length,
     );
+    story.windowStart = ((row['windowStart'] as int?) ?? story.summarized)
+        .clamp(story.summarized, story.turns.length);
     story.muted.addAll(strings(row['muted']).where(story.members.contains));
     story.facts.addAll(strings(row['facts']));
     return story;
@@ -167,6 +175,7 @@ class Story {
       fork.memo = memo;
       fork.summarized = summarized;
     }
+    fork.windowStart = windowStart.clamp(fork.summarized, fork.turns.length);
     fork.facts.addAll(facts);
     return fork;
   }
@@ -221,11 +230,21 @@ class Connection {
 }
 
 class Preferences {
+  static const defaultTemperature = 0.85;
+  static const defaultMaxTokens = 500;
+  static const defaultContextTokens = 32768;
+
   Connection connection = const Connection();
   String theme = 'system', personaId = '', prompt = '';
+  String protocolOverride = '';
+  String anchorOverride = '';
+  String prefillOverride = '';
   bool adult = false;
-  double? temperature;
-  int? maxTokens;
+  bool customParams = false;
+  bool autoRecover = true;
+  double? temperature = defaultTemperature;
+  int? maxTokens = defaultMaxTokens;
+  int contextTokens = defaultContextTokens;
   final people = <Persona>[];
   final lore = <Json>[];
   final shortcuts = <String>[];
@@ -236,22 +255,50 @@ class Preferences {
     'theme': theme,
     'persona': personaId,
     'prompt': prompt,
+    'protocolOverride': protocolOverride,
+    'anchorOverride': anchorOverride,
+    'prefillOverride': prefillOverride,
     'adult': adult,
+    'customParams': customParams,
+    'autoRecover': autoRecover,
     'temperature': temperature,
     'maxTokens': maxTokens,
+    'contextTokens': contextTokens,
     'people': people,
     'lore': lore,
     'shortcuts': shortcuts,
   };
   factory Preferences.load(Json row) {
     final p = Preferences();
+    final custom = row['customParams'] == true;
     p.connection = Connection.load(object(row['connection']));
     p.theme = row['theme'] ?? 'system';
     p.personaId = str(row['persona']);
     p.prompt = str(row['prompt']);
+    p.protocolOverride = row['protocolOverride'] is String
+        ? row['protocolOverride'] as String
+        : '';
+    p.anchorOverride = row['anchorOverride'] is String
+        ? row['anchorOverride'] as String
+        : '';
+    p.prefillOverride = row['prefillOverride'] is String
+        ? row['prefillOverride'] as String
+        : '';
     p.adult = row['adult'] == true;
-    p.temperature = (row['temperature'] as num?)?.toDouble();
-    p.maxTokens = row['maxTokens'];
+    p.customParams = custom;
+    p.autoRecover = row['autoRecover'] != false;
+    p.temperature =
+        (row['temperature'] as num?)?.toDouble() ??
+        (custom ? null : defaultTemperature);
+    p.maxTokens =
+        (row['maxTokens'] as num?)?.toInt() ??
+        (custom ? null : defaultMaxTokens);
+    final rawContext = (row['contextTokens'] as num?)?.toInt();
+    p.contextTokens =
+        (rawContext == null || (!custom && rawContext == 6144)
+                ? defaultContextTokens
+                : rawContext)
+            .clamp(1024, 131072);
     p.people.addAll(records(row['people']).map(Persona.load));
     p.lore.addAll(records(row['lore']));
     p.shortcuts.addAll(strings(row['shortcuts']));

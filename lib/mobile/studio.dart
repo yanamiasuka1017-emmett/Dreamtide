@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../core/cards.dart';
+import '../core/context.dart';
 import '../core/gateway.dart';
 import '../core/library.dart';
 import '../core/tavern.dart';
@@ -119,17 +120,29 @@ class _GenerationState extends State<Generation> {
   late final prompt = TextEditingController(text: prefs.prompt);
   late final temp = TextEditingController(text: prefs.temperature?.toString());
   late final length = TextEditingController(text: prefs.maxTokens?.toString());
+  late final contextWindow = TextEditingController(
+    text: prefs.contextTokens.toString(),
+  );
+  late final protocolCtrl = TextEditingController(text: prefs.protocolOverride);
+  late final anchorCtrl = TextEditingController(text: prefs.anchorOverride);
+  late final prefillCtrl = TextEditingController(text: prefs.prefillOverride);
+  late bool autoRecover = prefs.autoRecover;
   @override
   void dispose() {
     prompt.dispose();
     temp.dispose();
     length.dispose();
+    contextWindow.dispose();
+    protocolCtrl.dispose();
+    anchorCtrl.dispose();
+    prefillCtrl.dispose();
     super.dispose();
   }
 
   Future<void> save() async {
     final value = double.tryParse(temp.text);
     final max = int.tryParse(length.text);
+    final window = int.tryParse(contextWindow.text);
     if (temp.text.trim().isNotEmpty &&
             (value == null ||
                 !value.isFinite ||
@@ -138,13 +151,22 @@ class _GenerationState extends State<Generation> {
                     (prefs.connection.protocol == Protocol.anthropic
                         ? 1
                         : 2)) ||
-        length.text.trim().isNotEmpty && (max == null || max < 1)) {
-      throw const ServiceError('请检查温度范围和输出长度');
+        length.text.trim().isNotEmpty && (max == null || max < 1) ||
+        (window == null || window < 1024 || window > 131072)) {
+      throw const ServiceError('请检查温度范围、输出长度和上下文窗口');
     }
     prefs
+      ..customParams = true
       ..prompt = prompt.text.trim()
+      ..protocolOverride = protocolCtrl.text.trim()
+      ..anchorOverride = anchorCtrl.text.trim()
+      ..prefillOverride = prefillCtrl.text.trim().isEmpty
+          ? ''
+          : prefillCtrl.text
       ..temperature = value
-      ..maxTokens = max;
+      ..maxTokens = max
+      ..contextTokens = window
+      ..autoRecover = autoRecover;
     await widget.app.savePrefs();
   }
 
@@ -167,7 +189,7 @@ class _GenerationState extends State<Generation> {
           title: '温度',
           keyboard: const TextInputType.numberWithOptions(decimal: true),
         ),
-        const Caption('数值越低，措辞通常越稳定。'),
+        const Caption('数值越低，措辞通常越稳定。默认 0.85。'),
         const SizedBox(height: 12),
         Field(
           length,
@@ -175,7 +197,46 @@ class _GenerationState extends State<Generation> {
           title: '最多生成的 Token 数',
           keyboard: TextInputType.number,
         ),
-        const Caption('留空沿用服务商默认值。Anthropic 的默认输出上限为 4096。'),
+        const Caption('默认 500。留空沿用服务商默认值（Anthropic 默认 4096）。'),
+        const SizedBox(height: 12),
+        Field(
+          contextWindow,
+          '1024 到 131072',
+          title: '上下文窗口上限（Token）',
+          keyboard: TextInputType.number,
+        ),
+        const Caption('默认 32768（支持超长上下文与批量阶梯截断，最大化命中缓存）。'),
+        const SizedBox(height: 12),
+        RowLink(
+          FIcons.zap,
+          '异常回复自动重试',
+          () => setState(() => autoRecover = !autoRecover),
+          detail: '回复开头命中模板化拒答时，自动用开头预填重试一次',
+          end: FSwitch(
+            value: autoRecover,
+            semanticsLabel: '异常回复自动重试',
+            onChange: (v) => setState(() => autoRecover = v),
+          ),
+        ),
+        const SizedBox(height: 18),
+        const Divider(),
+        const SizedBox(height: 14),
+        const Caption('叙事协议与预填高级自定义（留空则使用内置默认，可随时恢复）'),
+        const SizedBox(height: 8),
+        Field(protocolCtrl, baseProtocol, title: '顶部基础协议（静态缓存区）', lines: 6),
+        const SizedBox(height: 14),
+        Field(anchorCtrl, tailAnchor, title: '尾部叙事锚点（每轮跟在最后）', lines: 3),
+        const SizedBox(height: 14),
+        Field(prefillCtrl, prefillTemplate, title: '开头预填模板（prefix）', lines: 3),
+        const Caption('提示：支持 {{char}} 和 {{user}}。末尾的换行与引号会原样保留。'),
+        const SizedBox(height: 8),
+        RowLink(FIcons.refreshCw, '恢复默认叙事模板', () {
+          setState(() {
+            protocolCtrl.clear();
+            anchorCtrl.clear();
+            prefillCtrl.clear();
+          });
+        }, detail: '清空上述三项自定义并回到内置精简版'),
       ],
     ),
     footer: Primary(

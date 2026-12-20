@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 
 import '../core/cards.dart';
+import '../core/gateway.dart';
 import '../core/library.dart';
 import '../core/tavern.dart';
 import 'connect.dart';
@@ -93,6 +94,61 @@ class _RoomState extends State<Room> with WidgetsBindingObserver {
       await app.edit(story, index, select: next);
     }
   }
+
+  void monitor() => sheet<void>(context, '请求监控面板', (ctx) {
+    return ListenableBuilder(
+      listenable: app,
+      builder: (_, __) {
+        final items = app.traces;
+        if (items.isEmpty) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 20),
+            child: Caption(
+              '还没有发送过请求。发送一条消息或点击预填重生成后，这里会显示实际报文、首字延迟、Token 消耗与降级状态。',
+            ),
+          );
+        }
+        return ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(ctx).height * .68,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Caption('最近 ${items.length} 次请求'),
+                  Touch(
+                    label: '清空监控记录',
+                    tap: app.clearTraces,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      child: Text(
+                        '清空',
+                        style: TextStyle(color: ctx.quiet, fontSize: 13),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              Flexible(
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: items.length,
+                  separatorBuilder: (_, __) => const Divider(),
+                  itemBuilder: (_, i) => _TraceCard(items[i]),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  });
 
   void options() {
     final person = app.prefs.persona(story.personaId);
@@ -223,6 +279,12 @@ class _RoomState extends State<Room> with WidgetsBindingObserver {
             '重新生成',
             () => go(() => generate(ActionType.swipe)),
           ),
+          RowLink(
+            FIcons.zap,
+            '预填重生成',
+            () => go(() => generate(ActionType.prefill)),
+            detail: '使用开头引导续写',
+          ),
         ],
         RowLink(
           FIcons.zap,
@@ -289,6 +351,12 @@ class _RoomState extends State<Room> with WidgetsBindingObserver {
             FIcons.refreshCw,
             '重新生成',
             () => go(() => generate(ActionType.swipe)),
+          ),
+          RowLink(
+            FIcons.zap,
+            '预填重生成',
+            () => go(() => generate(ActionType.prefill)),
+            detail: '使用开头引导续写',
           ),
           RowLink(
             FIcons.forward,
@@ -432,6 +500,13 @@ class _RoomState extends State<Room> with WidgetsBindingObserver {
                           : null,
                     ),
                   ],
+                  if (last)
+                    Glyph(
+                      FIcons.zap,
+                      '预填重生成',
+                      () => generate(ActionType.prefill),
+                      size: 19,
+                    ),
                   Glyph(FIcons.ellipsis, '消息操作', () => actions(t), size: 20),
                 ],
               ),
@@ -555,6 +630,13 @@ class _RoomState extends State<Room> with WidgetsBindingObserver {
                           ],
                         ),
                       ),
+                    ),
+                    Glyph(
+                      FIcons.activity,
+                      '监控面板',
+                      monitor,
+                      size: 20,
+                      raised: true,
                     ),
                     Glyph(
                       FIcons.ellipsis,
@@ -824,4 +906,117 @@ Iterable<String> narration(String text) sync* {
     offset = m.end;
   }
   if (offset < text.length) yield text.substring(offset);
+}
+
+class _TraceCard extends StatefulWidget {
+  const _TraceCard(this.trace);
+  final RequestTrace trace;
+  @override
+  State<_TraceCard> createState() => _TraceCardState();
+}
+
+class _TraceCardState extends State<_TraceCard> {
+  bool expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = widget.trace;
+    final ok =
+        t.statusCode != null && t.statusCode! >= 200 && t.statusCode! < 300;
+    final clock =
+        '${t.time.hour.toString().padLeft(2, '0')}:${t.time.minute.toString().padLeft(2, '0')}:${t.time.second.toString().padLeft(2, '0')}';
+    final tags = <String>[
+      t.mode,
+      if (t.statusCode != null) 'HTTP ${t.statusCode}' else '未收到响应',
+      if (t.usedPrefix) '已带prefix',
+      if (t.fallbackTriggered) '已降级',
+      if (t.refusalTriggered) '触发自动重试',
+    ];
+    final usageText = t.promptTokens != null || t.completionTokens != null
+        ? 'Token ${t.promptTokens ?? '-'} in / ${t.completionTokens ?? '-'} out'
+        : 'Token 未知';
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '$clock · ${tags.join(' · ')}',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: ok ? null : context.colors.error,
+                  ),
+                ),
+              ),
+              Touch(
+                label: '复制报文',
+                tap: () async {
+                  await Clipboard.setData(ClipboardData(text: t.rawPayload));
+                  if (context.mounted) toast(context, '已复制原始请求 JSON');
+                },
+                child: const Padding(
+                  padding: EdgeInsets.all(6),
+                  child: Icon(FIcons.copy, size: 15),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'TTFT ${t.ttftMs ?? '-'}ms · 总耗时 ${t.totalMs ?? '-'}ms · $usageText',
+            style: TextStyle(fontSize: 12, color: context.quiet),
+          ),
+          if (t.note.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                t.note,
+                style: TextStyle(fontSize: 12, color: context.quiet),
+              ),
+            ),
+          if (t.errorBody != null && t.errorBody!.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                t.errorBody!,
+                maxLines: 6,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: context.colors.error),
+              ),
+            ),
+          Touch(
+            label: expanded ? '收起请求报文' : '查看原始请求 JSON',
+            tap: () => setState(() => expanded = !expanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Text(
+                expanded ? '收起原始请求 JSON' : '展开原始请求 JSON',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+          if (expanded)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: context.soft,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: SelectableText(
+                t.rawPayload,
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }

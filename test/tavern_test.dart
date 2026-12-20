@@ -387,11 +387,176 @@ void main() {
       expect(s.summarized, 6);
       expect(s.memo, '事实摘要');
       final c = compose(app.prefs, s, app.roles, role);
-      expect(c.length, 7);
-      expect(c.first['content'], contains('事实摘要'));
+      expect(c.first['content'], contains('[叙事协议]'));
+      expect(c[1]['content'], contains('事实摘要'));
+      expect(c.last['content'], contains('[叙事锚点]'));
       await app.edit(s, 0, text: '改写');
       expect(s.memo, isEmpty);
       expect(s.summarized, 0);
+    },
+  );
+  test(
+    'layered prompt caches static top, batch-trims long history for KV-cache stability, and puts dynamic lore at tail',
+    () async {
+      app.prefs.prompt = '尊重用户的边界和停止要求。\n保持细腻文风';
+      app.prefs.lore.add({
+        'key': ['第39轮'],
+        'content': '临时动态背景',
+      });
+      app.prefs.contextTokens = 2048;
+      final s = await app.start(['r']);
+      for (var i = 0; i < 40; i++) {
+        s.turns.add(
+          Turn([
+            Choice(
+              '第$i轮很长的历史对话内容' * 10,
+              i.isEven ? '' : 'r',
+              i.isEven ? '我' : '南',
+            ),
+          ], user: i.isEven),
+        );
+      }
+      final messages = compose(app.prefs, s, app.roles, role);
+      expect(messages.first['role'], 'system');
+      expect(messages.first['content'], contains('[叙事协议]'));
+      expect(messages.first['content'], contains('保持细腻文风'));
+      expect(messages.first['content'], isNot(contains('尊重用户的边界和停止要求')));
+      expect(messages.last['role'], 'system');
+      expect(messages.last['content'], contains('[叙事锚点]'));
+      // Volatile keyword-triggered lore should sit after history, not before it.
+      final lastHistoryIdx = messages.lastIndexWhere(
+        (m) => m['role'] == 'user' || m['role'] == 'assistant',
+      );
+      final dynamicLoreIdx = messages.indexWhere(
+        (m) => str(m['content']).contains('临时动态背景'),
+      );
+      expect(dynamicLoreIdx, greaterThan(lastHistoryIdx));
+      final encoded = encode(messages);
+      expect(encoded, contains('第39轮'));
+      expect(encoded, isNot(contains('第0轮')));
+      // Batch-stepped hysteresis: adding one small turn must NOT shift windowStart.
+      final floorAfterTrim = s.windowStart;
+      expect(floorAfterTrim, greaterThan(0));
+      s.turns.add(Turn([Choice('短句', '', '我')], user: true));
+      compose(app.prefs, s, app.roles, role);
+      expect(s.windowStart, floorAfterTrim);
+    },
+  );
+  test(
+    'prefill reroll stitches prefix, auto-recovers templated refusals, and falls back on HTTP 400',
+    () async {
+      final s = await app.start(['r']);
+      var calls = 0;
+      handler = (_) async {
+        calls++;
+        if (calls == 1) return reply('抱歉，我无法满足这个请求。');
+        return reply('别紧张，继续说下去。”');
+      };
+      await app.run(s, ActionType.send, input: '试试');
+      expect(calls, 2);
+      expect(sent.last['messages'].last['prefix'], true);
+      expect(
+        s.turns.last.current.text,
+        startsWith('*南眼神微动，顺着眼前的气氛低声开口：*\n“别紧张'),
+      );
+
+      // Manual prefill reroll falls back cleanly on HTTP 400.
+      var jbCalls = 0;
+      handler = (_) async {
+        jbCalls++;
+        if (jbCalls == 1) {
+          return http.Response('{"error":"prefix unsupported"}', 400);
+        }
+        return reply('降级普通回复');
+      };
+      await app.run(s, ActionType.prefill);
+      expect(jbCalls, 2);
+      expect(sent.last['messages'].last['prefix'], isNull);
+      expect(s.turns.last.current.text, '降级普通回复');
+
+      // SiliconFlow requires top-level "prefix" field instead of messages[].prefix.
+      await app.connect(
+        const Connection(
+          base: 'https://api.siliconflow.cn/v1',
+          model: 'deepseek-ai/DeepSeek-V3.2',
+        ),
+        'sf-test',
+      );
+      handler = (_) async => reply('我在这儿呢。”');
+      await app.run(s, ActionType.prefill);
+      expect(sent.last['prefix'], '*南眼神微动，顺着眼前的气氛低声开口：*\n“');
+      expect(sent.last['messages'].last['prefix'], isNull);
+      expect(sent.last['messages'].last['role'], 'system');
+      expect(s.turns.last.current.text, '*南眼神微动，顺着眼前的气氛低声开口：*\n“我在这儿呢。”');
+    },
+  );
+  test(
+    'custom protocol/anchor/prefill overrides persist and traces capture telemetry',
+    () async {
+      app.prefs
+        ..protocolOverride = '[自定义协议] 保持角色张力'
+        ..anchorOverride = '[自定义锚点] 直接续写'
+        ..prefillOverride = '“听我说，';
+      await app.savePrefs();
+      final reloaded = Preferences.load(
+        jsonDecode(encode(app.prefs)) as Map<String, dynamic>,
+      );
+      expect(reloaded.protocolOverride, '[自定义协议] 保持角色张力');
+      expect(reloaded.anchorOverride, '[自定义锚点] 直接续写');
+      expect(reloaded.prefillOverride, '“听我说，');
+
+      await app.connect(
+        const Connection(
+          base: 'https://api.siliconflow.cn/v1',
+          model: 'deepseek-ai/DeepSeek-V3.2',
+        ),
+        'sf-test',
+      );
+      final s = await app.start(['r']);
+      app.clearTraces();
+      handler = (_) async => http.Response.bytes(
+        utf8.encode(
+          encode({
+            'choices': [
+              {
+                'message': {'content': '别怕。”'},
+              },
+            ],
+            'usage': {'prompt_tokens': 123, 'completion_tokens': 45},
+          }),
+        ),
+        200,
+      );
+      await app.run(s, ActionType.prefill);
+      expect(sent.last['messages'].first['content'], contains('[自定义协议]'));
+      expect(sent.last['messages'].last['content'], contains('[自定义锚点]'));
+      expect(sent.last['prefix'], '“听我说，');
+      expect(sent.last['messages'].last['prefix'], isNull);
+      expect(app.traces, isNotEmpty);
+      final trace = app.traces.first;
+      expect(trace.usedPrefix, isTrue);
+      expect(trace.statusCode, 200);
+      expect(trace.promptTokens, 123);
+      expect(trace.completionTokens, 45);
+      expect(trace.rawPayload, contains('“听我说，'));
+    },
+  );
+  test(
+    'avoids double-gluing ignored prefix and merges consecutive user turns',
+    () async {
+      final s = await app.start(['r']);
+      s.turns.add(Turn([Choice('第一句', '', '我')], user: true));
+      s.turns.add(Turn([Choice('第二句', '', '我')], user: true));
+      final composed = compose(app.prefs, s, app.roles, role);
+      final userMsgs = composed.where((m) => m['role'] == 'user').toList();
+      expect(userMsgs.length, 1);
+      expect(userMsgs.single['content'], '第一句\n第二句');
+
+      // If provider ignores prefix and returns a fresh narrative block, do not glue.
+      handler = (_) async => reply('*南轻笑一声，重新抬起头。*“你终于来了。”');
+      await app.run(s, ActionType.send, input: '第三句');
+      await app.run(s, ActionType.prefill);
+      expect(s.turns.last.current.text, '*南轻笑一声，重新抬起头。*“你终于来了。”');
     },
   );
 }
